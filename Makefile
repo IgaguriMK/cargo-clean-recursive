@@ -1,17 +1,12 @@
-CRATE_NAME:=cargo-clean-recursive
-
 .PHONY: all
 all: check
 
 .PHONY: check
-check: soft-clean
+check:
 	cargo test
 	cargo fmt -- --check
 	cargo clippy -- -D warnings
-
-.PHONY: soft-clean
-soft-clean:
-	cargo clean -p $(CRATE_NAME)
+	cargo audit
 
 .PHONY: clean
 clean:
