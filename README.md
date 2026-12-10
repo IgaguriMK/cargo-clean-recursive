@@ -45,6 +45,12 @@ In the case of --dry-run, no actual clean is performed.
 cargo clean-recursive --dry-run
 ```
 
+By default up to one `cargo clean` per CPU runs at a time. Use `--jobs / -j` to change that:
+
+```
+cargo clean-recursive --jobs 4
+```
+
 You can specify starting directory to recursive search.
 
 ```
