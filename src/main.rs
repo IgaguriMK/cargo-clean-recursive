@@ -4,13 +4,17 @@ use std::fs::read_dir;
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command};
+use std::process::{self, Command, Output};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
 
 use anyhow::{Context, Error, Result};
 use clap::{Parser, ValueEnum};
 
 const DEFAULT_SKIP_DIR_NAMES: [&str; 3] = [".git", ".rustup", ".cargo"];
+const DEFAULT_CONCURRENCY_LIMIT: usize = 64;
 
 fn main() -> Result<()> {
     let mut args = args().collect::<Vec<_>>();
@@ -51,6 +55,10 @@ struct Args {
     #[clap(short = 'v', long)]
     verbose: bool,
 
+    /// Maximum number of `cargo clean` processes to run at once [default: number of CPUs]
+    #[clap(short = 'j', long, default_value_t = get_concurrency())]
+    jobs: usize,
+
     /// Target directory
     path: Option<PathBuf>,
 }
@@ -81,82 +89,88 @@ impl Args {
             current_dir().context("getting current_dir")?
         };
 
-        let mut executions = Vec::new();
+        // Find every project first, then clean them with a bounded number of
+        // concurrent `cargo clean` processes. Spawning one process per project
+        // while scanning kept a pipe open for every project until the end and
+        // failed with "Too many open files" on large trees under the default
+        // macOS limit of 256 descriptors.
+        let mut projects = Vec::new();
 
-        process_dir(
-            path,
-            depth,
-            &skips,
-            delete_mode,
-            self.io_error_handling,
-            &mut executions,
-        )?;
+        process_dir(path, depth, &skips, self.io_error_handling, &mut projects)?;
+
+        let clean_args = delete_mode.cargo_clean_args();
+        let jobs = self.jobs;
 
         let mut sum = bytesize::ByteSize::b(0);
 
-        // Wait for all children to finish and sum up the space saved
-        for CargoCleanExecution { child, path } in executions {
-            match child.wait_with_output() {
-                Ok(output) => {
-                    // We only care if the command was successfully finished.
-                    // Cargo may fail to clean due to various reasons.
-                    //   (eg. too old format version of Cargo.toml, missing permission, etc.)
-                    // We don't care about them.
-                    if output.status.success() {
-                        // cargo clean's output gets piped to stdout for some reason
-                        let output = String::from_utf8_lossy(&output.stderr);
-                        let output = output.trim();
-
-                        // If verbose mode is enabled, print the output.
-                        if self.verbose {
-                            eprintln!("==== {} ====\n{}", path.display(), output);
-                        }
-
-                        // Get the first line of the cargo's output.
-                        let output = output
-                            .split_once('\n')
-                            .map(|(first_line, _)| first_line)
-                            .unwrap_or(output);
-
-                        // If project is already clean, we don't need to parse size.
-                        if self.dry_run {
-                            // If cargo prints "Summary 0 files", we don't need to parse it.
-                            if output == "Summary 0 files" {
-                                continue;
-                            }
-                        } else {
-                            // If cargo prints "Removed 0 files", we don't need to parse it.
-                            if output == "Removed 0 files" {
-                                continue;
-                            }
-                        }
-
-                        // upon a non-empty cargo clean, we find how much data was removed.
-                        // The 3rd item is the data amount (eg 7MiB)
-                        //
-                        // Example cargo's output:
-                        //   Removed 2020 files, 986.5MiB total
-                        let size = output
-                            .split_whitespace()
-                            .nth(3)
-                            .map(bytesize::ByteSize::from_str);
-
-                        match size {
-                            Some(Ok(size)) => {
-                                sum += size;
-                            }
-                            _ => {
-                                eprintln!("Failed to parse size of cargo clean output: {}", output);
-                            }
-                        }
-                    }
-                }
-                // If we failed to get the output, we just print the error.
-                //
-                // Erors may occur if the child process was started but not finished.
-                // We can't do anything about it.
+        // Sum up the space saved, in scan order.
+        for (path, output) in run_cargo_clean(&projects, &clean_args, jobs) {
+            let output = match output {
+                Ok(output) => output,
                 Err(e) => {
-                    eprintln!("Failed to get child process output: {}", e);
+                    eprintln!("cleaning directory {}: {:#}", path.display(), e);
+                    continue;
+                }
+            };
+
+            // We only care if the command was successfully finished.
+            // Cargo may fail to clean due to various reasons.
+            //   (eg. too old format version of Cargo.toml, missing permission, etc.)
+            // We don't care about them.
+            if !output.status.success() {
+                continue;
+            }
+
+            // cargo clean reports on stderr
+            let output = String::from_utf8_lossy(&output.stderr);
+            let output = output.trim();
+
+            // If verbose mode is enabled, print the output.
+            if self.verbose {
+                eprintln!("==== {} ====\n{}", path.display(), output);
+            }
+
+            // Find cargo's summary line. Warnings (eg. about profiles in
+            // non-root packages) or lock messages can come before it.
+            //
+            // Example cargo's output:
+            //   Removed 2020 files, 986.5MiB total
+            //   Summary 2020 files, 986.5MiB total   (with --dry-run)
+            let summary = output
+                .lines()
+                .map(str::trim)
+                .find(|line| line.starts_with("Removed ") || line.starts_with("Summary "));
+
+            let summary = match summary {
+                Some(summary) => summary,
+                None => {
+                    eprintln!(
+                        "Failed to find the summary in cargo clean output for {}: {}",
+                        path.display(),
+                        output
+                    );
+                    continue;
+                }
+            };
+
+            // If project is already clean, we don't need to parse size.
+            if summary == "Removed 0 files" || summary == "Summary 0 files" {
+                continue;
+            }
+
+            // upon a non-empty cargo clean, we find how much data was removed.
+            // The 4th item is the data amount (eg 986.5MiB)
+            let size = summary
+                .split_whitespace()
+                .nth(3)
+                .map(bytesize::ByteSize::from_str);
+
+            match size {
+                Some(Ok(size)) => {
+                    sum += size;
+                }
+                _ => {
+                    eprintln!("Failed to parse size of cargo clean output: {}", summary);
                 }
             }
         }
@@ -175,9 +189,8 @@ fn process_dir(
     path: PathBuf,
     depth: usize,
     skips: &HashSet<String>,
-    del_mode: DeleteMode,
     io_error_handling: IoErrorHandling,
-    executions: &mut Vec<CargoCleanExecution>,
+    projects: &mut Vec<PathBuf>,
 ) -> Result<()> {
     if depth == 0 {
         return Ok(());
@@ -189,8 +202,10 @@ fn process_dir(
         }
     }
 
-    detect_and_clean(&path, del_mode, executions)
-        .with_context(|| format!("cleaning directory {}", path.display()))?;
+    if is_standalone_project(&path) {
+        eprintln!("Checking {:?}", path);
+        projects.push(path.clone());
+    }
 
     let rd = match read_dir(&path)
         .handle_io_error(io_error_handling)
@@ -210,14 +225,8 @@ fn process_dir(
         };
 
         if entry.file_type()?.is_dir() {
-            if let Err(e) = process_dir(
-                entry.path(),
-                depth - 1,
-                skips,
-                del_mode,
-                io_error_handling,
-                executions,
-            ) {
+            if let Err(e) = process_dir(entry.path(), depth - 1, skips, io_error_handling, projects)
+            {
                 eprintln!("{:#}", e);
             }
         }
@@ -226,58 +235,54 @@ fn process_dir(
     Ok(())
 }
 
-fn detect_and_clean(
-    path: &Path,
-    del_mode: DeleteMode,
-    executions: &mut Vec<CargoCleanExecution>,
-) -> Result<()> {
+fn is_standalone_project(path: &Path) -> bool {
     let is_cargo_dir = path.join("Cargo.toml").is_file();
     // Don't attempt to clean workspace members, affects --dry-run estimation.
     let is_standalone = path.join("Cargo.lock").is_file();
-    if !(is_cargo_dir && is_standalone) {
-        return Ok(());
-    }
-
-    eprintln!("Checking {:?}", path);
-
-    let mut args = Vec::<&'static str>::new();
-
-    if del_mode.do_release() {
-        args.push("--release");
-    }
-    if del_mode.do_doc() {
-        args.push("--doc");
-    }
-    if del_mode.dry_run {
-        args.push("--dry-run");
-    }
-
-    executions.push(spawn_cargo_clean(path, &args)?);
-
-    Ok(())
+    is_cargo_dir && is_standalone
 }
 
-fn spawn_cargo_clean(current_dir: &Path, args: &[&str]) -> Result<CargoCleanExecution> {
-    let child = Command::new("cargo")
-        .arg("clean")
-        .args(args)
-        .current_dir(current_dir)
-        .stdin(process::Stdio::null())
-        .stdout(process::Stdio::null())
-        .stderr(process::Stdio::piped())
-        .spawn()
-        .context("failed to spawn `cargo clean`")?;
+/// Runs `cargo clean` in every project with at most `jobs` processes at a
+/// time, and returns each project's result in the order of `projects`.
+fn run_cargo_clean(
+    projects: &[PathBuf],
+    args: &[&str],
+    jobs: usize,
+) -> Vec<(PathBuf, Result<Output>)> {
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(projects.len()));
 
-    Ok(CargoCleanExecution {
-        child,
-        path: current_dir.to_path_buf(),
-    })
-}
+    thread::scope(|scope| {
+        for _ in 0..jobs.min(projects.len()) {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let path = match projects.get(index) {
+                    Some(path) => path,
+                    None => break,
+                };
+                let output = Command::new("cargo")
+                    .arg("clean")
+                    .args(args)
+                    .current_dir(path)
+                    .stdin(process::Stdio::null())
+                    .stdout(process::Stdio::null())
+                    .stderr(process::Stdio::piped())
+                    .output()
+                    .context("failed to run `cargo clean`");
+                results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((index, output));
+            });
+        }
+    });
 
-#[derive(Debug)]
-struct CargoCleanExecution {
-    child: Child,
-    path: PathBuf,
+    let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    results.sort_by_key(|(index, _)| *index);
+    results
+        .into_iter()
+        .map(|(index, output)| (projects[index].clone(), output))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -288,12 +293,18 @@ struct DeleteMode {
 }
 
 impl DeleteMode {
-    fn do_doc(self) -> bool {
-        self.doc
-    }
-
-    fn do_release(self) -> bool {
-        self.release
+    fn cargo_clean_args(self) -> Vec<&'static str> {
+        let mut args = Vec::new();
+        if self.release {
+            args.push("--release");
+        }
+        if self.doc {
+            args.push("--doc");
+        }
+        if self.dry_run {
+            args.push("--dry-run");
+        }
+        args
     }
 }
 
@@ -332,4 +343,33 @@ impl<T> IoErrorHandlingExt<T> for std::result::Result<T, std::io::Error> {
             },
         }
     }
+}
+
+fn get_concurrency() -> usize {
+    // Limit concurrency by CPU parallelism
+    let cpu_parallelism = thread::available_parallelism().map_or(1, |n| n.get());
+
+    // Limit concurrency by FD limit
+    let fd_limit = (get_fd_limit() / 2).max(1);
+
+    // Take the smaller of the two
+    cpu_parallelism.min(fd_limit)
+}
+
+#[cfg(unix)]
+fn get_fd_limit() -> usize {
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return DEFAULT_CONCURRENCY_LIMIT;
+        }
+
+        limit.rlim_cur.min(limit.rlim_max) as usize
+    }
+}
+
+#[cfg(not(unix))]
+fn get_fd_limit() -> usize {
+    DEFAULT_CONCURRENCY_LIMIT
 }
