@@ -14,6 +14,7 @@ use anyhow::{Context, Error, Result};
 use clap::{Parser, ValueEnum};
 
 const DEFAULT_SKIP_DIR_NAMES: [&str; 3] = [".git", ".rustup", ".cargo"];
+const DEFAULT_CONCURRENCY_LIMIT: usize = 64;
 
 fn main() -> Result<()> {
     let mut args = args().collect::<Vec<_>>();
@@ -55,8 +56,8 @@ struct Args {
     verbose: bool,
 
     /// Maximum number of `cargo clean` processes to run at once [default: number of CPUs]
-    #[clap(short = 'j', long)]
-    jobs: Option<usize>,
+    #[clap(short = 'j', long, default_value_t = get_concurrency())]
+    jobs: usize,
 
     /// Target directory
     path: Option<PathBuf>,
@@ -98,10 +99,7 @@ impl Args {
         process_dir(path, depth, &skips, self.io_error_handling, &mut projects)?;
 
         let clean_args = delete_mode.cargo_clean_args();
-        let jobs = self
-            .jobs
-            .unwrap_or_else(|| thread::available_parallelism().map_or(4, |n| n.get()))
-            .max(1);
+        let jobs = self.jobs;
 
         let mut sum = bytesize::ByteSize::b(0);
 
@@ -345,4 +343,33 @@ impl<T> IoErrorHandlingExt<T> for std::result::Result<T, std::io::Error> {
             },
         }
     }
+}
+
+fn get_concurrency() -> usize {
+    // Limit concurrency by CPU parallelism
+    let cpu_parallelism = thread::available_parallelism().map_or(1, |n| n.get());
+
+    // Limit concurrency by FD limit
+    let fd_limit = (get_fd_limit() / 2).max(1);
+
+    // Take the smaller of the two
+    cpu_parallelism.min(fd_limit)
+}
+
+#[cfg(unix)]
+fn get_fd_limit() -> usize {
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return DEFAULT_CONCURRENCY_LIMIT;
+        }
+
+        limit.rlim_cur.min(limit.rlim_max) as usize
+    }
+}
+
+#[cfg(not(unix))]
+fn get_fd_limit() -> usize {
+    DEFAULT_CONCURRENCY_LIMIT
 }
