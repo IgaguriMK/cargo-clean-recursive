@@ -45,7 +45,7 @@ In the case of --dry-run, no actual clean is performed.
 cargo clean-recursive --dry-run
 ```
 
-By default up to one `cargo clean` per CPU runs at a time. Use `--jobs / -j` to change that:
+By default up to one `cargo clean` per CPU runs at a time. Use `--jobs` / `-j` to change that:
 
 ```
 cargo clean-recursive --jobs 4

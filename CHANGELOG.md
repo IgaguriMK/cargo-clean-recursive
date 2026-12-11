@@ -1,4 +1,14 @@
 
+Version 1.2.0
+------------------------------------
+
+New Features:
+
+* Add command's concurrency limit (`--jobs N` / `-j N`) (#17)
+
+Fixes:
+
+* Fixed an issue where the "Too many open files" error occurred when many projects were present. (#17)
 
 Version 1.1.0
 ------------------------------------
